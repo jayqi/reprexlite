@@ -1,12 +1,18 @@
-from contextlib import redirect_stdout
+import ast
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, redirect_stdout
+from contextvars import copy_context
 import dataclasses
+from inspect import CO_COROUTINE
 from io import StringIO
 from itertools import chain
 import os
 from pathlib import Path
 from pprint import pformat
 import traceback
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from types import CodeType
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 
 try:
     from typing import Self  # type: ignore  # Python 3.11+
@@ -133,36 +139,7 @@ class Statement:
         Returns:
             RawResult: Dataclass instance holding evaluation results.
         """
-        if isinstance(self.stmt, cst.EmptyLine):
-            return RawResult(config=self.config, raw=None, stdout=None)
-
-        if "__name__" not in scope:
-            scope["__name__"] = "__reprex__"
-        stdout_io = StringIO()
-        try:
-            with redirect_stdout(stdout_io):
-                try:
-                    # Treat as a single expression
-                    result = eval(self.code.strip(), scope)
-                except SyntaxError:
-                    # Treat as a statement
-                    exec(self.code.strip(), scope)
-                    result = None
-            stdout = stdout_io.getvalue().strip()
-        except Exception as exc:
-            result = None
-            # Skip first step of traceback, since that is this evaluate method
-            if exc.__traceback__ is not None:
-                tb = exc.__traceback__.tb_next
-                stdout = (
-                    "Traceback (most recent call last):\n"
-                    + "".join(line for line in traceback.format_tb(tb))
-                    + f"{type(exc).__name__}: {exc}"
-                )
-        finally:
-            stdout_io.close()
-
-        return RawResult(config=self.config, raw=result, stdout=stdout or None)
+        return _evaluate_statements([self], scope)[0]
 
     @property
     def raw_code(self) -> str:
@@ -221,6 +198,72 @@ class Statement:
         if isinstance(other, Statement):
             return self.raw_code == other.raw_code
         return NotImplemented
+
+
+@contextmanager
+def _capture(result: RawResult) -> Iterator[None]:
+    """Keep each statement's output and traceback with its own result."""
+    with StringIO() as stdout, redirect_stdout(stdout):
+        try:
+            yield
+            result.stdout = stdout.getvalue().strip() or None
+        except Exception as exc:
+            tb = exc.__traceback__
+            # Hide the capture and evaluation frames, preserving the example's frames.
+            while tb is not None and tb.tb_frame.f_globals is globals():
+                tb = tb.tb_next
+            result.stdout = (
+                "Traceback (most recent call last):\n"
+                + "".join(traceback.format_tb(tb))
+                + f"{type(exc).__name__}: {exc}"
+            )
+
+
+def _evaluate_statements(statements: Sequence[Statement], scope: dict) -> List[RawResult]:
+    results = []
+    pending = []
+    for statement in statements:
+        result = RawResult(config=statement.config, raw=None, stdout=None)
+        results.append(result)
+        if isinstance(statement.stmt, cst.EmptyLine):
+            continue
+        with _capture(result):
+            source = statement.code.strip()
+            try:
+                code = compile(source, "<string>", "eval", flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
+            except SyntaxError:
+                code = compile(source, "<string>", "exec", flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
+            pending.append((code, result))
+
+    def evaluate(code: CodeType) -> Any:
+        scope.setdefault("__name__", "__reprex__")
+        # eval also accepts code compiled in exec mode, including async statements.
+        return eval(code, scope)
+
+    async def evaluate_async() -> None:
+        for code, result in pending:
+            with _capture(result):
+                value = evaluate(code)
+                result.raw = await value if code.co_flags & CO_COROUTINE else value
+
+    if any(code.co_flags & CO_COROUTINE for code, _ in pending):
+        # All statements in an async example share a loop. A notebook may already
+        # be running its own loop on this thread, which asyncio.run cannot nest.
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        if loop is None:
+            asyncio.run(evaluate_async())
+        else:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pool.submit(copy_context().run, asyncio.run, evaluate_async()).result()
+    else:
+        # Synchronous examples may call asyncio.run themselves.
+        for code, result in pending:
+            with _capture(result):
+                result.raw = evaluate(code)
+    return results
 
 
 @dataclasses.dataclass
@@ -370,7 +413,7 @@ class Reprex:
             # Evaluate for new results
             if scope is None:
                 scope = {}
-            results = [statement.evaluate(scope=scope) for statement in statements]
+            results = _evaluate_statements(statements, scope)
             return cls(
                 config=config,
                 statements=statements,

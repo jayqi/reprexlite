@@ -1,3 +1,4 @@
+import asyncio
 import builtins
 from collections import namedtuple
 from textwrap import dedent
@@ -12,6 +13,45 @@ from tests.utils import assert_equals, assert_not_equals, assert_str_equals
 Case = namedtuple("Case", ["id", "input", "expected"])
 
 cases = [
+    Case(
+        id="top-level await",
+        input="""\
+        import asyncio
+        x = await asyncio.sleep(0, result=41)
+        await asyncio.sleep(0, result=x + 1)
+        """,
+        expected="""\
+        import asyncio
+        x = await asyncio.sleep(0, result=41)
+        await asyncio.sleep(0, result=x + 1)
+        #> 42
+        """,
+    ),
+    Case(
+        id="async with and async for",
+        input="""\
+        import asyncio
+        async def numbers():
+            yield 1
+            yield 2
+
+        async with asyncio.Lock():
+            async for x in numbers():
+                print(x)
+        """,
+        expected="""\
+        import asyncio
+        async def numbers():
+            yield 1
+            yield 2
+
+        async with asyncio.Lock():
+            async for x in numbers():
+                print(x)
+        #> 1
+        #> 2
+        """,
+    ),
     Case(
         id="list comprehension",
         input="""\
@@ -207,6 +247,53 @@ cases = [
         """,
     ),
 ]
+
+
+def test_await_shares_one_loop_inside_a_running_loop():
+    async def caller():
+        outer = asyncio.get_running_loop()
+        result = Reprex.from_input(
+            "import asyncio\n"
+            "loop = await asyncio.sleep(0, result=asyncio.get_running_loop())\n"
+            "await asyncio.sleep(0, result=asyncio.get_running_loop() is loop)"
+        )
+        assert result.results[-1].raw is True
+        assert result.scope["loop"] is not outer
+        assert result.scope["loop"].is_closed()
+        assert asyncio.get_running_loop() is outer
+
+    asyncio.run(caller())
+
+
+def test_await_traceback_and_recovery():
+    result = Reprex.from_input(
+        "async def fail():\n    raise ValueError('oops')\nawait fail()\n2 + 2"
+    )
+    assert_str_equals(
+        "Traceback (most recent call last):\n"
+        '  File "<string>", line 1, in <module>\n'
+        '  File "<string>", line 2, in fail\n'
+        "ValueError: oops",
+        result.results[-2].stdout,
+    )
+    assert result.results[-1].raw == 4
+
+
+def test_explicit_asyncio_run():
+    result = Reprex.from_input("import asyncio\nasyncio.run(asyncio.sleep(0, result=7))")
+    assert result.results[-1].raw == 7
+
+
+def test_await_does_not_leak_an_internal_exception():
+    result = Reprex.from_input(
+        "import asyncio, sys\nawait asyncio.sleep(0, result=sys.exc_info()[0] is None)"
+    )
+    assert result.results[-1].raw is True
+
+
+def test_restore_scope_defaults_between_statements():
+    result = Reprex.from_input("del __name__\n__name__")
+    assert result.results[-1].raw == "__reprex__"
 
 
 @pytest.mark.parametrize("case", cases, ids=(c.id for c in cases))

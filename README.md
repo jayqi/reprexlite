@@ -152,3 +152,21 @@ reprex(code)
 #> <sup>Created at 2021-02-26 00:32:00 PST by [reprexlite](https://github.com/jayqi/reprexlite) v0.3.0</sup>
 #> <reprexlite.formatting.GitHubReprex object at 0x109059f10>
 ```
+
+### Async examples
+
+You can use top-level `await`, `async for`, and `async with` in a reprex.
+For example, the following input and its output can be pasted into an IPython shell:
+
+```python
+import asyncio
+answer = await asyncio.sleep(0, result=42)
+answer
+#> 42
+```
+
+An example that uses these constructs runs in its own asyncio event loop.
+All statements in the example share that loop. In a notebook, create loop-bound
+objects inside the example so they belong to its loop. To run the same code
+as a regular Python script, wrap the async code in an `async def` function
+and call it with `asyncio.run()`.
